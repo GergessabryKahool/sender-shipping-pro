@@ -1,0 +1,31 @@
+{
+  "apiKey": "YOUR_TURBO_API_KEY_HERE",
+  "baseUrl": "https://platform.turbo.info",
+  "mainClientCode": 0,
+  "subSender": "Your Store Name",
+  "followPhone": "01000000000",
+  "shipmentType": 1,
+  "openPkg": 1,
+  "minAddrLen": 15,
+  "autoFixPrices": true,
+  "smartLearnPrices": true,
+  "deductPaid": false,
+  "sendConcurrency": 12,
+  "turboEmail": "your-turbo-email@example.com",
+  "turboPassword": "YOUR_TURBO_PASSWORD_HERE",
+  "priceRulesVersion": 2,
+  "priceRules": [],
+  "customRegionRules": [],
+  "auth": {
+    "enabled": true,
+    "unifiedUsername": "staff",
+    "unifiedPassword": "CHANGE_STAFF_PASSWORD",
+    "adminUsername": "admin",
+    "adminPassword": "CHANGE_ADMIN_PASSWORD"
+  },
+  "license": {
+    "enforced": true,
+    "version": 1,
+    "requireEveryLaunch": false
+  }
+}

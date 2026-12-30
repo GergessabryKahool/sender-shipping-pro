@@ -1,0 +1,35 @@
+# Private runtime configuration & live credentials (NEVER commit!)
+config.json
+config.tmp.json
+
+# Private customer database & backups (NEVER commit!)
+smart_shipping_db.json
+smart_shipping_db.bak.json
+smart_shipping_db*.json
+
+# Private local serial keys text file (NEVER commit!)
+SERIAL_KEYS_PRIVATE_DO_NOT_SHARE.txt
+*serial*private*.txt
+
+# Logs, receipts, spreadsheets, media & archives
+desktop_debug.log
+*.log
+receipts/
+*.xlsx
+*.xls
+*.csv
+*.mp4
+*.zip
+*.lnk
+
+# Temporary backups, test artifacts, duplicate exe & DPAPI files
+Smart_Shipping_Desktop.exe
+*.bak
+*.bak_*
+*.staging.exe
+.test_*
+saved_login.dat
+license_activation.dat
+node_modules/
+Thumbs.db
+.DS_Store
