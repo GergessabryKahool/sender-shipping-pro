@@ -4788,14 +4788,25 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
+function isLoopbackDesktopHost() {
+  if (typeof location === 'undefined') return true;
+  if (location.protocol === 'file:') return true;
+  return location.hostname === '127.0.0.1' || location.hostname === 'localhost';
+}
+
 async function ensureDesktopBackendAlive() {
   try {
-    const r = await fetchWithTimeout(API_BASE + '/api/ping', { cache: 'no-store' }, 1600);
+    const r = await fetchWithTimeout(API_BASE + '/api/ping', { cache: 'no-store' }, 2500);
     if (r.ok) {
       isDesktopServerAlive = true;
       return true;
     }
   } catch (e) {}
+
+  if (!isLoopbackDesktopHost()) {
+    isDesktopServerAlive = false;
+    return false;
+  }
 
   const candidates = Array.from({ length: 10 }, (_, i) => 'http://127.0.0.1:' + (48921 + i));
   const checks = await Promise.all(candidates.map(async base => {
@@ -5127,6 +5138,29 @@ async function saveDatabaseToDisk(immediate) {
 
 // Keepalive connection to local desktop server so it never closes while window is open
 function startDesktopKeepAlive() {
+  const isDesktopLocal = isLoopbackDesktopHost();
+  if (!isDesktopLocal) {
+    isDesktopServerAlive = navigator.onLine !== false;
+    window.addEventListener('beforeunload', () => {
+      try {
+        if (_dbLoaded && _authVault.unlocked) {
+          if (convertedRows.length > 0) {
+            SERVER_DB.lastSession = { savedAt: new Date().toISOString(), rows: convertedRows };
+          }
+          SERVER_DB.updatedAt = new Date().toISOString();
+          SERVER_DB.walletTransactions = walletTransactions;
+          SERVER_DB.courierRows = courierRows;
+          SERVER_DB.settlementState = settlementState;
+          SERVER_DB.offlineQueue = offlineQueue;
+          SERVER_DB.learnedPriceRules = learnedPriceRules;
+          const blob = new Blob([JSON.stringify(SERVER_DB)], { type: 'application/json' });
+          if (navigator.sendBeacon) navigator.sendBeacon(API_BASE + '/api/database', blob);
+        }
+      } catch (e) {}
+    });
+    return;
+  }
+
   const sendPing = () => {
     fetch(API_BASE + '/api/ping', { cache: 'no-store' })
       .then(r => {
@@ -5191,7 +5225,9 @@ function startDesktopKeepAlive() {
 async function checkNetworkAndAutoSync() {
   const wasServerDown = !isDesktopServerAlive;
   let online = navigator.onLine;
-  if (online) {
+  if (!isLoopbackDesktopHost()) {
+    isDesktopServerAlive = online;
+  } else if (online) {
     try {
       const r = await fetchWithTimeout(API_BASE + '/api/net-check', { cache: 'no-store' }, 3500);
       if (r.ok) {
@@ -18525,5 +18561,20 @@ if (typeof document !== 'undefined' && typeof document.addEventListener === 'fun
 
 fs.writeFileSync(path.join(__dirname, 'Smart_Shipping_App_Win11.html'), html, 'utf8');
 console.log('Successfully generated upgraded Smart_Shipping_App_Win11.html (' + html.length + ' chars)');
+
+// Also emit static web bundle into public/ for Vercel web deployment
+const pubDir = path.join(__dirname, 'public');
+if (!fs.existsSync(pubDir)) fs.mkdirSync(pubDir, { recursive: true });
+fs.writeFileSync(path.join(pubDir, 'index.html'), html, 'utf8');
+for (const [srcName, dstName] of [
+  ['xlsx.full.min.js', 'xlsx.full.min.js'],
+  ['app_icon.png', 'app_icon.png'],
+  ['app_icon.ico', 'favicon.ico'],
+  ['app_icon.ico', 'app_icon.ico']
+]) {
+  const srcP = path.join(__dirname, srcName);
+  if (fs.existsSync(srcP)) fs.copyFileSync(srcP, path.join(pubDir, dstName));
+}
+console.log('Synced web assets to public/ (index.html, xlsx.full.min.js, icons)');
 
 

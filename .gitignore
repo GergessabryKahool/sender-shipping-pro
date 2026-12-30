@@ -30,6 +30,9 @@ Smart_Shipping_Desktop.exe
 .test_*
 saved_login.dat
 license_activation.dat
+# Build output for web (generated on Vercel via node build_app.js)
+public/
+.vercel/
 node_modules/
 Thumbs.db
 .DS_Store

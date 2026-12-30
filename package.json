@@ -1,0 +1,13 @@
+{
+  "name": "sender-shipping-pro",
+  "version": "6.0.0",
+  "description": "Sender Shipping Pro v6.0 - Hardened Serial Licensing, Live Turbo Portal Sync, Sheet Comparison and Returns - By Gerges Sabry",
+  "author": "Gerges Sabry",
+  "license": "SEE LICENSE IN LICENSE",
+  "scripts": {
+    "build": "node build_app.js"
+  },
+  "dependencies": {
+    "@vercel/blob": "^2.3.0"
+  }
+}
