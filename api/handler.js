@@ -659,12 +659,21 @@ async function handler(req, res) {
     }
 
     const urlObj = new URL(req.url, 'http://localhost');
-    const reqPath = urlObj.pathname;
+    let reqPath = urlObj.searchParams.get('__ssp_path') || urlObj.pathname;
+    if (!reqPath.startsWith('/')) reqPath = '/' + reqPath;
+    reqPath = reqPath.replace(/\/{2,}/g, '/');
     const method = String(req.method || 'GET').toUpperCase();
     const cookies = parseCookies(req);
 
     // Public utility routes
-    if (reqPath === '/api/ping') return sendJson(res, 200, { alive: true, mode: 'web', version: APP_VERSION });
+    if (reqPath === '/api/ping') {
+      return sendJson(res, 200, {
+        alive: true,
+        mode: 'web',
+        version: APP_VERSION,
+        storage: getVercelBlobModule() ? 'blob' : 'ephemeral'
+      });
+    }
     if (reqPath === '/api/net-check') return sendJson(res, 200, { online: true, mode: 'web' });
     if (reqPath === '/api/exit') return sendJson(res, 200, { exiting: false, mode: 'web' });
 
@@ -1098,8 +1107,12 @@ async function handler(req, res) {
     }
 
     if (reqPath === '/api/regions' && method === 'GET') {
-      const regPath = path.join(process.cwd(), 'turbo_regions_api.json');
-      if (fs.existsSync(regPath)) {
+      const regCandidates = [
+        path.join(process.cwd(), 'turbo_regions_api.json'),
+        path.join(__dirname, '..', 'turbo_regions_api.json')
+      ];
+      const regPath = regCandidates.find(p => fs.existsSync(p));
+      if (regPath) {
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Cache-Control', 'public, max-age=3600');
