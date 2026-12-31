@@ -4452,7 +4452,7 @@ const html = `<!DOCTYPE html>
           🔑 تفعيل السيريال والمتابعة للدخول
         </button>
         <div style="font-size:0.72rem;color:var(--text-muted);text-align:center;line-height:1.5;border-top:1px solid var(--border-color);padding-top:10px;">
-          التفعيل مشفّر بـ PBKDF2-HMAC-SHA256 ومرتبط ببصمة هذا الجهاز عبر Windows DPAPI<br/>
+          <span id="serialGateBindingNote">التفعيل مشفّر بـ PBKDF2-HMAC-SHA256 ومرتبط ببصمة هذا الجهاز والمكان (لا يُطلب مجدداً بعد التفعيل)</span><br/>
           <strong>Copyright © 2026 By Gerges Sabry • Sender Shipping Pro v6.0</strong>
         </div>
       </form>
@@ -4609,15 +4609,21 @@ const html = `<!DOCTYPE html>
           <div style="margin-top:14px;padding-top:12px;border-top:1.5px dashed var(--border-strong);">
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
               <div style="font-weight:800;font-size:0.90rem;color:var(--primary);">🔑 إدارة سيريالات التفعيل (Serial License Manager)</div>
-              <span id="upLicenseActiveBadge" class="mini-badge badge-ok" style="margin:0;font-family:monospace;">نشط</span>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span id="upTrustedDevicesBadge" class="mini-badge hidden" style="margin:0;font-size:0.73rem;">📍 الأجهزة المحفوظة: 0</span>
+                <span id="upLicenseActiveBadge" class="mini-badge badge-ok" style="margin:0;font-family:monospace;">نشط</span>
+              </div>
             </div>
 
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:var(--surface-soft);border:1px solid var(--border-color);">
               <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.78rem;font-weight:700;cursor:pointer;">
                 <input type="checkbox" id="upLicReqEveryLaunch" />
-                <span>طلب السيريال في كل مرة يُفتح فيها البرنامج (بدلاً من حفظ التفعيل على الجهاز)</span>
+                <span>طلب السيريال في كل مرة يُفتح فيها البرنامج (بدلاً من حفظ بصمة الجهاز والمكان)</span>
               </label>
-              <button type="button" class="btn btn-glass" style="padding:4px 10px;font-size:0.74rem;" onclick="adminManageLicense('set_policy')">💾 حفظ السياسة</button>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button type="button" id="upClearDevicesBtn" class="btn btn-glass hidden" style="padding:4px 10px;font-size:0.74rem;color:var(--rose);" onclick="adminManageLicense('clear_devices')">🧹 مسح بصمات الأجهزة</button>
+                <button type="button" class="btn btn-glass" style="padding:4px 10px;font-size:0.74rem;" onclick="adminManageLicense('set_policy')">💾 حفظ السياسة</button>
+              </div>
             </div>
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
@@ -4688,6 +4694,146 @@ function getAuthSessionToken() {
   return _authVault.token || '';
 }
 
+// ================= PERSISTENT WEB DEVICE & PLACE FINGERPRINT VAULT =================
+const WEB_DEVICE_LIC_LS_KEY = 'ssp_web_device_lic_v6';
+const WEB_DEVICE_IDB_NAME = 'ssp_device_vault_v6';
+const WEB_DEVICE_IDB_STORE = 'kv';
+let _webDeviceFp = '';
+let _webDeviceLicToken = '';
+let _webDeviceVaultPromise = null;
+
+function collectStableHardwareTraits() {
+  let gpuVendor = '';
+  let gpuRenderer = '';
+  try {
+    const cvs = document.createElement('canvas');
+    const gl = cvs.getContext('webgl') || cvs.getContext('experimental-webgl');
+    if (gl) {
+      const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+      if (dbg) {
+        gpuVendor = String(gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) || '');
+        gpuRenderer = String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) || '');
+      } else {
+        gpuVendor = String(gl.getParameter(gl.VENDOR) || '');
+        gpuRenderer = String(gl.getParameter(gl.RENDERER) || '');
+      }
+    }
+  } catch (e) {}
+  let tz = '';
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch (e) {}
+  const langBase = String(navigator.language || '').split('-')[0].toLowerCase();
+  const plat = String((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '').toLowerCase();
+  return [
+    'v6',
+    plat,
+    String(navigator.hardwareConcurrency || ''),
+    String(navigator.deviceMemory || ''),
+    String(navigator.maxTouchPoints || 0),
+    tz,
+    langBase,
+    gpuVendor.trim().toLowerCase(),
+    gpuRenderer.trim().toLowerCase()
+  ].join('|');
+}
+
+function fallbackHashHex(str) {
+  let h1 = 0x811c9dc5, h2 = 0x9e3779b9;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return ('00000000' + (h1 >>> 0).toString(16)).slice(-8) + ('00000000' + (h2 >>> 0).toString(16)).slice(-8);
+}
+
+async function computeWebHardwareFingerprint() {
+  const raw = collectStableHardwareTraits();
+  try {
+    if (window.crypto && window.crypto.subtle && typeof TextEncoder === 'function') {
+      const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (e) {}
+  return fallbackHashHex(raw);
+}
+
+function openDeviceVaultIdb() {
+  return new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      const req = indexedDB.open(WEB_DEVICE_IDB_NAME, 1);
+      req.onupgradeneeded = () => {
+        try {
+          if (!req.result.objectStoreNames.contains(WEB_DEVICE_IDB_STORE)) {
+            req.result.createObjectStore(WEB_DEVICE_IDB_STORE);
+          }
+        } catch (e) {}
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (e) { resolve(null); }
+  });
+}
+
+async function readIdbDeviceLic() {
+  const db = await openDeviceVaultIdb();
+  if (!db) return '';
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(WEB_DEVICE_IDB_STORE, 'readonly');
+      const r = tx.objectStore(WEB_DEVICE_IDB_STORE).get('device_lic');
+      r.onsuccess = () => resolve(typeof r.result === 'string' ? r.result : '');
+      r.onerror = () => resolve('');
+    } catch (e) { resolve(''); }
+  });
+}
+
+async function writeIdbDeviceLic(val) {
+  const db = await openDeviceVaultIdb();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(WEB_DEVICE_IDB_STORE, 'readwrite');
+      if (val) tx.objectStore(WEB_DEVICE_IDB_STORE).put(val, 'device_lic');
+      else tx.objectStore(WEB_DEVICE_IDB_STORE).delete('device_lic');
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch (e) { resolve(); }
+  });
+}
+
+async function saveWebDeviceLic(tok) {
+  const clean = String(tok || '').trim();
+  _webDeviceLicToken = clean;
+  try {
+    if (clean) localStorage.setItem(WEB_DEVICE_LIC_LS_KEY, clean);
+    else localStorage.removeItem(WEB_DEVICE_LIC_LS_KEY);
+  } catch (e) {}
+  await writeIdbDeviceLic(clean);
+}
+
+async function clearWebDeviceLic() {
+  await saveWebDeviceLic('');
+}
+
+async function ensureWebDeviceVaultReady() {
+  if (_webDeviceFp) return;
+  if (!_webDeviceVaultPromise) {
+    _webDeviceVaultPromise = (async () => {
+      _webDeviceFp = await computeWebHardwareFingerprint();
+      let lsTok = '';
+      try { lsTok = String(localStorage.getItem(WEB_DEVICE_LIC_LS_KEY) || '').trim(); } catch (e) {}
+      let idbTok = '';
+      try { idbTok = await readIdbDeviceLic(); } catch (e) {}
+      const best = lsTok || idbTok || '';
+      _webDeviceLicToken = best;
+      if (best && !lsTok) { try { localStorage.setItem(WEB_DEVICE_LIC_LS_KEY, best); } catch (e) {} }
+      if (best && !idbTok) { try { await writeIdbDeviceLic(best); } catch (e) {} }
+    })().catch(() => {});
+  }
+  await _webDeviceVaultPromise;
+}
+
 function getSafeLocalStorageConfig(cfg) {
   const src = cfg || {};
   return {
@@ -4753,6 +4899,13 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
       if (tok && !headers.has('X-Auth-Token')) {
         headers.set('X-Auth-Token', tok);
       }
+      if (_webDeviceFp && !headers.has('X-Device-FP')) {
+        headers.set('X-Device-FP', _webDeviceFp);
+      }
+      const isLicAwareRoute = urlStr.includes('/api/auth/status') || urlStr.includes('/api/auth/login') || urlStr.includes('/api/license/');
+      if (_webDeviceLicToken && isLicAwareRoute && !headers.has('X-Device-Lic')) {
+        headers.set('X-Device-Lic', _webDeviceLicToken);
+      }
       nextInit.headers = headers;
       const resp = await _origFetch(input, nextInit);
       const isPublicAuth = urlStr.includes('/api/auth/') || urlStr.includes('/api/license/') || urlStr.includes('/api/ping') || urlStr.includes('/api/net-check') || urlStr.includes('/api/exit');
@@ -4765,6 +4918,7 @@ if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
           const clone = resp.clone();
           const j = await clone.json();
           if (j && j.licenseRequired) {
+            clearWebDeviceLic();
             wipeSensitiveClientStateOnLock();
             refreshAuthGateFromServer();
             showToast('🔑 تم إيقاف أو تغيير سيريال التفعيل — أدخل سيريالاً صالحاً', '#dc2626');
@@ -5659,14 +5813,15 @@ function formatSerialKeyInputLive(inp) {
   if (inp.value !== formatted) inp.value = formatted;
 }
 
-function updateActiveLicenseBadges(serialId, serialHint) {
-  const txt = serialHint ? ('🔑 ' + serialHint + (serialId ? ' (' + serialId + ')' : '')) : '🔑 مرخّص';
+function updateActiveLicenseBadges(serialId, serialHint, placeBound) {
+  const baseTxt = serialHint ? ('🔑 ' + serialHint + (serialId ? ' (' + serialId + ')' : '')) : '🔑 مرخّص';
+  const txt = (placeBound && !isLoopbackDesktopHost()) ? (baseTxt + ' • 📍 بصمة الجهاز والمكان محفوظة') : baseTxt;
   const el1 = document.getElementById('authActiveSerialText');
   if (el1) el1.textContent = txt;
   const el2 = document.getElementById('footerActiveSerialBadge');
-  if (el2) el2.textContent = txt;
+  if (el2) el2.textContent = baseTxt;
   const el3 = document.getElementById('upLicenseActiveBadge');
-  if (el3) el3.textContent = txt;
+  if (el3) el3.textContent = baseTxt;
 }
 
 function applyAuthStatusToLoginUI(statusData) {
@@ -5675,10 +5830,24 @@ function applyAuthStatusToLoginUI(statusData) {
   _authVault.licensed = !!data.licensed;
   _authVault.activeSerialId = data.activeSerialId || '';
   _authVault.activeSerialHint = data.activeSerialHint || '';
+  _authVault.placeBound = !!data.placeBound;
   _authVault.hasSavedCreds = !!data.hasSavedCreds;
   _authVault.savedUsername = data.savedUsername || '';
   if (data.profile) _authVault.profile = data.profile;
   if (data.staffProfile) _authVault.staffProfile = data.staffProfile;
+
+  if (data.licensed && data.deviceLicToken) {
+    saveWebDeviceLic(data.deviceLicToken);
+  } else if (data.success && !data.licensed) {
+    clearWebDeviceLic();
+  }
+
+  const bindNoteEl = document.getElementById('serialGateBindingNote');
+  if (bindNoteEl) {
+    bindNoteEl.textContent = isLoopbackDesktopHost()
+      ? 'التفعيل مشفّر بـ PBKDF2-HMAC-SHA256 ومرتبط ببصمة هذا الجهاز عبر Windows DPAPI'
+      : 'التفعيل مشفّر بـ PBKDF2-HMAC-SHA256 ويحفظ بصمة الجهاز والمكان تلقائياً (لا يُطلب مجدداً على نفس الجهاز)';
+  }
 
   const serialPanel = document.getElementById('serialGatePanel');
   const loginPanel = document.getElementById('loginGatePanel');
@@ -5717,7 +5886,7 @@ function applyAuthStatusToLoginUI(statusData) {
   serialPanel?.classList.add('hidden');
   loginPanel?.classList.remove('hidden');
   if (subEl) subEl.textContent = 'الخطوة 2: تسجيل الدخول باليوزر وكلمة المرور • Sender Shipping Pro v6.0';
-  updateActiveLicenseBadges(_authVault.activeSerialId, _authVault.activeSerialHint);
+  updateActiveLicenseBadges(_authVault.activeSerialId, _authVault.activeSerialHint, _authVault.placeBound);
 
   const uEl = document.getElementById('authLoginUser');
   const pEl = document.getElementById('authLoginPass');
@@ -5788,6 +5957,7 @@ async function submitSerialActivation(e) {
   }
   if (btn) { btn.disabled = true; btn.textContent = '⏳ جاري التحقق المشفّر من السيريال...'; }
   try {
+    await ensureWebDeviceVaultReady();
     const resp = await fetchWithTimeout(API_BASE + '/api/license/activate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5809,13 +5979,17 @@ async function submitSerialActivation(e) {
       }
       return;
     }
+    if (data.deviceLicToken) {
+      await saveWebDeviceLic(data.deviceLicToken);
+    }
     errEl?.classList.add('hidden');
     if (inp) inp.value = '';
-    showToast('✅ تم تفعيل Sender Shipping Pro بنجاح (' + (data.serialHint || '') + ')!', '#059669');
+    const extraMsg = (data.placeBound && !isLoopbackDesktopHost()) ? ' — تم حفظ بصمة الجهاز والمكان' : '';
+    showToast('✅ تم تفعيل Sender Shipping Pro بنجاح (' + (data.serialHint || '') + ')' + extraMsg + '!', '#059669');
     await refreshAuthGateFromServer();
   } catch (err) {
     if (errEl) {
-      errEl.textContent = '⚠️ تعذر الاتصال بسيرفر البرنامج المحلي';
+      errEl.textContent = '⚠️ تعذر الاتصال بسيرفر المنظومة — تأكد من الإنترنت وأعد المحاولة';
       errEl.classList.remove('hidden');
     }
   } finally {
@@ -5824,17 +5998,19 @@ async function submitSerialActivation(e) {
 }
 
 async function deactivateMachineLicense() {
-  if (!confirm('هل تريد إلغاء تفعيل السيريال على هذا الجهاز وإدخال سيريال جديد؟')) return;
+  if (!confirm('هل تريد إلغاء تفعيل السيريال وبصمة هذا الجهاز وإدخال سيريال جديد؟')) return;
   try {
+    await ensureWebDeviceVaultReady();
     await fetchWithTimeout(API_BASE + '/api/license/deactivate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{}'
     }, 4000);
   } catch (e) {}
+  await clearWebDeviceLic();
   wipeSensitiveClientStateOnLock();
   await refreshAuthGateFromServer();
-  showToast('🔑 تم إلغاء التفعيل المحلي — أدخل سيريالاً جديداً للتشغيل', '#475569');
+  showToast('🔑 تم إلغاء تفعيل الجهاز ومسح بصمته — أدخل سيريالاً جديداً للتشغيل', '#475569');
 }
 
 async function loadAdminLicenseSlots() {
@@ -5850,7 +6026,16 @@ async function loadAdminLicenseSlots() {
     }
     const chk = document.getElementById('upLicReqEveryLaunch');
     if (chk) chk.checked = !!data.requireEveryLaunch;
-    updateActiveLicenseBadges(data.activeSerialId, data.activeSerialHint);
+    const devBadge = document.getElementById('upTrustedDevicesBadge');
+    const clrBtn = document.getElementById('upClearDevicesBtn');
+    if (typeof data.trustedDevicesCount === 'number') {
+      if (devBadge) { devBadge.textContent = '📍 بصمات محفوظة: ' + data.trustedDevicesCount; devBadge.classList.remove('hidden'); }
+      if (clrBtn) clrBtn.classList.remove('hidden');
+    } else {
+      devBadge?.classList.add('hidden');
+      clrBtn?.classList.add('hidden');
+    }
+    updateActiveLicenseBadges(data.activeSerialId, data.activeSerialHint, _authVault.placeBound);
     renderAdminLicenseSlots(data.serials || [], data.activeSerialId || '');
   } catch (e) {
     listEl.innerHTML = '<div style="text-align:center;padding:10px;color:var(--rose);font-size:0.78rem;">تعذر الاتصال بالسيرفر</div>';
@@ -5914,6 +6099,8 @@ async function adminManageLicense(action, serialId) {
     payload.count = 10;
   } else if (action === 'set_policy') {
     payload.requireEveryLaunch = !!document.getElementById('upLicReqEveryLaunch')?.checked;
+  } else if (action === 'clear_devices') {
+    if (!confirm('هل تريد مسح جميع بصمات الأجهزة والأماكن المحفوظة على الويب؟ سيُطلب السيريال مجدداً على كل الأجهزة الأخرى (عدا جهازك الحالي).')) return;
   }
 
   try {
@@ -5946,10 +6133,18 @@ async function adminManageLicense(action, serialId) {
       revealBox.classList.remove('hidden');
     }
 
+    if (data.deviceLicToken) {
+      await saveWebDeviceLic(data.deviceLicToken);
+    }
+    const devBadge = document.getElementById('upTrustedDevicesBadge');
+    if (devBadge && typeof data.trustedDevicesCount === 'number') {
+      devBadge.textContent = '📍 بصمات محفوظة: ' + data.trustedDevicesCount;
+    }
+
     renderAdminLicenseSlots(data.serials || [], _authVault.activeSerialId);
     showToast('✅ تم تحديث السيريالات وحفظها مشفّرة بنجاح!', '#059669');
   } catch (e) {
-    showToast('❌ تعذر الاتصال بالسيرفر المحلي', '#dc2626');
+    showToast('❌ تعذر الاتصال بالسيرفر', '#dc2626');
   }
 }
 
@@ -5962,6 +6157,7 @@ function copyGeneratedSerialsText() {
 
 async function refreshAuthGateFromServer() {
   try {
+    await ensureWebDeviceVaultReady();
     const r = await fetchWithTimeout(API_BASE + '/api/auth/status', { cache: 'no-store' }, 4000);
     if (r.ok) {
       const st = await r.json();
@@ -5974,6 +6170,7 @@ async function refreshAuthGateFromServer() {
 
 async function initAuthGate() {
   attachAuthLockObserver();
+  await ensureWebDeviceVaultReady();
   try { localStorage.removeItem('smart_shipping_auth_session_v1'); } catch (e) {}
 
   let tabTok = '';

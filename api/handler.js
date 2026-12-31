@@ -326,12 +326,14 @@ function ensureConfigStructures(cfg) {
   if (!auth.staffProfile || typeof auth.staffProfile !== 'object') { auth.staffProfile = defaultProfile(false); modified = true; }
 
   if (!cfg.license || typeof cfg.license !== 'object') {
-    cfg.license = { enforced: true, version: 1, requireEveryLaunch: false, serials: DEFAULT_SERIAL_SEEDS.map(s => Object.assign({}, s)) };
+    cfg.license = { enforced: true, version: 1, requireEveryLaunch: false, trustedEpoch: 1, trustedDevices: [], serials: DEFAULT_SERIAL_SEEDS.map(s => Object.assign({}, s)) };
     modified = true;
   }
   const lic = cfg.license;
   if (lic.enforced !== true) { lic.enforced = true; modified = true; }
   if (typeof lic.requireEveryLaunch !== 'boolean') { lic.requireEveryLaunch = false; modified = true; }
+  if (typeof lic.trustedEpoch !== 'number' || lic.trustedEpoch < 1) { lic.trustedEpoch = 1; modified = true; }
+  if (!Array.isArray(lic.trustedDevices)) { lic.trustedDevices = []; modified = true; }
   if (!Array.isArray(lic.serials) || lic.serials.length === 0) {
     lic.serials = DEFAULT_SERIAL_SEEDS.map(s => Object.assign({}, s));
     modified = true;
@@ -520,27 +522,173 @@ function updateRateLimitCookie(req, res, cookies, kind, reset, maxFails, lockSec
   return { fails, lockedFor };
 }
 
-function checkRequestLicense(cookies, cfg) {
+function hmacShort(label, data) {
+  return crypto.createHmac('sha256', getAppSecretKey()).update(`${label}|${data}`, 'utf8').digest('base64url').slice(0, 24);
+}
+
+function normalizeClientIp(rawIp) {
+  let ip = String(rawIp || '').split(',')[0].trim();
+  if (!ip) return '';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  // Normalize IPv6 to /64 prefix so OS temporary IPv6 privacy extensions on the same device/router still match
+  if (ip.includes(':')) {
+    const parts = ip.split(':').filter(Boolean);
+    return parts.slice(0, 4).join(':').toLowerCase();
+  }
+  return ip;
+}
+
+function safeDecodeHeader(val) {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  try { return decodeURIComponent(s); } catch (e) { return s; }
+}
+
+function computeRequestDeviceAndPlace(req) {
+  const rawFp = String(req.headers['x-device-fp'] || '').trim().slice(0, 128);
+  const hwHash = rawFp ? hmacShort('hw', rawFp) : '';
+  const rawIp = req.headers['x-forwarded-for'] || req.headers['x-real-ip'] || (req.socket && req.socket.remoteAddress) || '';
+  const normIp = normalizeClientIp(rawIp);
+  const country = String(req.headers['x-vercel-ip-country'] || '').trim().toUpperCase();
+  const city = safeDecodeHeader(req.headers['x-vercel-ip-city'] || '');
+  const placeHash = normIp ? hmacShort('place', `${normIp}|${country}|${city}`) : '';
+  const placeLabel = (city && country) ? `${city}, ${country}` : (country || 'المكان المحفوظ');
+  return { hwHash, placeHash, placeLabel };
+}
+
+function pruneInvalidTrustedDevices(lic) {
+  if (!lic || !Array.isArray(lic.trustedDevices)) return [];
+  const valid = lic.trustedDevices.filter(d => d && d.serialId && d.serialFp && !!findActiveEnabledSlot(lic, d.serialId, d.serialFp));
+  lic.trustedDevices = valid.slice(-40);
+  return lic.trustedDevices;
+}
+
+function upsertTrustedDevice(lic, slot, reqInfo) {
+  if (!lic || !slot || !reqInfo || (!reqInfo.hwHash && !reqInfo.placeHash)) return;
+  if (!Array.isArray(lic.trustedDevices)) lic.trustedDevices = [];
+  const fp = computeSerialEntryFingerprint(slot);
+  const nowIso = new Date().toISOString();
+  const list = pruneInvalidTrustedDevices(lic);
+  const existingIdx = list.findIndex(d =>
+    (reqInfo.hwHash && d.hwHash === reqInfo.hwHash && (!reqInfo.placeHash || !d.placeHash || d.placeHash === reqInfo.placeHash))
+  );
+  const rec = {
+    id: (existingIdx >= 0 && list[existingIdx].id) ? list[existingIdx].id : ('dev_' + crypto.randomBytes(4).toString('hex')),
+    serialId: String(slot.id),
+    serialFp: fp,
+    hwHash: reqInfo.hwHash || '',
+    placeHash: reqInfo.placeHash || '',
+    placeLabel: reqInfo.placeLabel || 'المكان المحفوظ',
+    activatedAt: (existingIdx >= 0 && list[existingIdx].activatedAt) ? list[existingIdx].activatedAt : nowIso,
+    lastSeenAt: nowIso
+  };
+  if (existingIdx >= 0) list[existingIdx] = rec;
+  else list.push(rec);
+  lic.trustedDevices = list.slice(-40);
+}
+
+function removeTrustedDevice(lic, reqInfo) {
+  if (!lic || !Array.isArray(lic.trustedDevices) || !reqInfo) return false;
+  const before = lic.trustedDevices.length;
+  lic.trustedDevices = lic.trustedDevices.filter(d => {
+    if (!d) return false;
+    if (reqInfo.hwHash && d.hwHash === reqInfo.hwHash) return false;
+    if (!reqInfo.hwHash && reqInfo.placeHash && d.placeHash === reqInfo.placeHash) return false;
+    return true;
+  });
+  return lic.trustedDevices.length !== before;
+}
+
+function buildDeviceLicToken(slot, hwHash, epoch, persistent) {
+  const fp = computeSerialEntryFingerprint(slot);
+  return encryptJsonToken({
+    sid: String(slot.id),
+    fp,
+    hint: String(slot.hint || 'SSP-••••'),
+    hwHash: hwHash || '',
+    epoch: Number(epoch) || 1,
+    persistent: !!persistent,
+    iat: Date.now()
+  });
+}
+
+function resolveRequestLicense(req, res, cookies, cfg, reqInfo) {
   const lic = cfg.license;
   const reqEvery = !!(lic && lic.requireEveryLaunch);
+  const curEpoch = Number(lic && lic.trustedEpoch) || 1;
+  const COOKIE_MAX_AGE = 34560000; // 400 days (browser max persistent cookie lifetime)
+
+  // Layer 1: HttpOnly AES-256-GCM cookie (fastest path)
   const licData = decryptJsonToken(cookies.ssp_lic || '');
-  if (!licData || !licData.sid || !licData.fp) {
-    return { licensed: false, activeSerialId: '', activeSerialHint: '', requireEveryLaunch: reqEvery };
+  if (licData && licData.sid && licData.fp) {
+    const epochOk = !licData.epoch || licData.epoch === curEpoch;
+    const hwOk = !licData.hwHash || !reqInfo.hwHash || licData.hwHash === reqInfo.hwHash;
+    const policyOk = !(reqEvery && licData.persistent);
+    const slot = (epochOk && hwOk && policyOk) ? findActiveEnabledSlot(lic, licData.sid, licData.fp) : null;
+    if (slot) {
+      return {
+        licensed: true,
+        activeSerialId: String(slot.id),
+        activeSerialHint: String(slot.hint || licData.hint || ''),
+        activeSerialFp: licData.fp,
+        requireEveryLaunch: reqEvery,
+        placeBound: !reqEvery,
+        placeLabel: reqInfo.placeLabel,
+        source: 'cookie'
+      };
+    }
   }
-  if (reqEvery && licData.persistent) {
-    return { licensed: false, activeSerialId: '', activeSerialHint: '', requireEveryLaunch: reqEvery };
+
+  // Layer 2: Client persistent vault proof (localStorage + IndexedDB) bound to this hardware fingerprint
+  const rawDevLic = String(req.headers['x-device-lic'] || '').trim();
+  if (!reqEvery && rawDevLic) {
+    const tokData = decryptJsonToken(rawDevLic);
+    if (tokData && tokData.sid && tokData.fp) {
+      const epochOk = !tokData.epoch || tokData.epoch === curEpoch;
+      const hwOk = !tokData.hwHash || !reqInfo.hwHash || tokData.hwHash === reqInfo.hwHash;
+      const slot = (epochOk && hwOk) ? findActiveEnabledSlot(lic, tokData.sid, tokData.fp) : null;
+      if (slot) {
+        const freshTok = buildDeviceLicToken(slot, reqInfo.hwHash || tokData.hwHash, curEpoch, true);
+        setCookie(req, res, 'ssp_lic', freshTok, { maxAge: COOKIE_MAX_AGE });
+        return {
+          licensed: true,
+          activeSerialId: String(slot.id),
+          activeSerialHint: String(slot.hint || tokData.hint || ''),
+          activeSerialFp: computeSerialEntryFingerprint(slot),
+          requireEveryLaunch: false,
+          placeBound: true,
+          placeLabel: reqInfo.placeLabel,
+          source: 'device_vault',
+          freshDeviceLicToken: freshTok
+        };
+      }
+    }
   }
-  const slot = findActiveEnabledSlot(lic, licData.sid, licData.fp);
-  if (!slot) {
-    return { licensed: false, activeSerialId: '', activeSerialHint: '', requireEveryLaunch: reqEvery };
+
+  // Layer 3: Server-side Trusted Device + Place Fingerprint registry in Private Vercel Blob
+  if (!reqEvery && reqInfo.hwHash && reqInfo.placeHash && Array.isArray(lic && lic.trustedDevices)) {
+    const rec = lic.trustedDevices.find(d => d && d.hwHash === reqInfo.hwHash && d.placeHash === reqInfo.placeHash);
+    if (rec) {
+      const slot = findActiveEnabledSlot(lic, rec.serialId, rec.serialFp);
+      if (slot) {
+        const freshTok = buildDeviceLicToken(slot, reqInfo.hwHash, curEpoch, true);
+        setCookie(req, res, 'ssp_lic', freshTok, { maxAge: COOKIE_MAX_AGE });
+        return {
+          licensed: true,
+          activeSerialId: String(slot.id),
+          activeSerialHint: String(slot.hint || ''),
+          activeSerialFp: computeSerialEntryFingerprint(slot),
+          requireEveryLaunch: false,
+          placeBound: true,
+          placeLabel: rec.placeLabel || reqInfo.placeLabel,
+          source: 'place_fingerprint',
+          freshDeviceLicToken: freshTok
+        };
+      }
+    }
   }
-  return {
-    licensed: true,
-    activeSerialId: String(slot.id),
-    activeSerialHint: String(slot.hint || licData.hint || ''),
-    activeSerialFp: licData.fp,
-    requireEveryLaunch: reqEvery
-  };
+
+  return { licensed: false, activeSerialId: '', activeSerialHint: '', activeSerialFp: '', requireEveryLaunch: reqEvery, placeBound: false, placeLabel: '', source: '' };
 }
 
 function authenticateRequest(req, cookies, cfg, licState, allowCookieAuth) {
@@ -678,22 +826,28 @@ async function handler(req, res) {
     if (reqPath === '/api/exit') return sendJson(res, 200, { exiting: false, mode: 'web' });
 
     const cfg = await loadConfig(false);
-    const licState = checkRequestLicense(cookies, cfg);
+    const reqInfo = computeRequestDeviceAndPlace(req);
+    const licState = resolveRequestLicense(req, res, cookies, cfg, reqInfo);
 
     // -------- PRE-AUTH LICENSE ROUTES --------
     if (reqPath === '/api/license/status' && method === 'GET') {
       const rl = checkRateLimitCookie(cookies, 'serial');
-      return sendJson(res, 200, {
+      const out = {
         success: true,
         licensed: licState.licensed,
         activeSerialId: licState.activeSerialId,
         activeSerialHint: licState.activeSerialHint,
         requireEveryLaunch: licState.requireEveryLaunch,
+        placeBound: !!licState.placeBound,
+        placeLabel: licState.placeLabel || '',
+        licenseSource: licState.source || '',
         lockoutSeconds: rl.lockRem,
         appName: APP_DISPLAY_NAME,
         version: APP_VERSION,
         copyright: APP_COPYRIGHT
-      });
+      };
+      if (licState.freshDeviceLicToken) out.deviceLicToken = licState.freshDeviceLicToken;
+      return sendJson(res, 200, out);
     }
 
     if (reqPath === '/api/license/activate' && method === 'POST') {
@@ -710,8 +864,9 @@ async function handler(req, res) {
       if (norm.length < 8) {
         return sendJson(res, 400, { success: false, error: 'يرجى إدخال سيريال تفعيل صحيح (مثال: SSP-XXXX-XXXX-XXXX-XXXX)' });
       }
+      const freshCfg = await loadConfig(true);
       let matched = null;
-      for (const s of (cfg.license.serials || [])) {
+      for (const s of (freshCfg.license.serials || [])) {
         if (s.enabled === false) continue;
         if (verifyPasswordHash(norm, s.salt, s.hash, s.iter)) {
           matched = s;
@@ -732,28 +887,37 @@ async function handler(req, res) {
       }
 
       updateRateLimitCookie(req, res, cookies, 'serial', true, 5, 60);
-      const fp = computeSerialEntryFingerprint(matched);
-      const reqEvery = !!cfg.license.requireEveryLaunch;
-      const licCookieVal = encryptJsonToken({
-        sid: matched.id,
-        fp,
-        hint: matched.hint || maskSerialForHint(rawSerial),
-        persistent: !reqEvery,
-        iat: Date.now()
-      });
-      setCookie(req, res, 'ssp_lic', licCookieVal, reqEvery ? {} : { maxAge: 31536000 });
+      const reqEvery = !!freshCfg.license.requireEveryLaunch;
+      const curEpoch = Number(freshCfg.license.trustedEpoch) || 1;
+      const licCookieVal = buildDeviceLicToken(matched, reqInfo.hwHash, curEpoch, !reqEvery);
+      setCookie(req, res, 'ssp_lic', licCookieVal, reqEvery ? {} : { maxAge: 34560000 });
+
+      if (!reqEvery && (reqInfo.hwHash || reqInfo.placeHash)) {
+        upsertTrustedDevice(freshCfg.license, matched, reqInfo);
+        await saveConfig(freshCfg);
+      }
+
       return sendJson(res, 200, {
         success: true,
         licensed: true,
         serialId: matched.id,
         serialHint: matched.hint || maskSerialForHint(rawSerial),
-        requireEveryLaunch: reqEvery
+        requireEveryLaunch: reqEvery,
+        placeBound: !reqEvery,
+        placeLabel: reqInfo.placeLabel,
+        deviceLicToken: reqEvery ? '' : licCookieVal
       });
     }
 
     if (reqPath === '/api/license/deactivate' && method === 'POST') {
       clearCookie(req, res, 'ssp_lic');
       clearCookie(req, res, 'ssp_auth');
+      if (reqInfo.hwHash || reqInfo.placeHash) {
+        const freshCfg = await loadConfig(true);
+        if (removeTrustedDevice(freshCfg.license, reqInfo)) {
+          await saveConfig(freshCfg);
+        }
+      }
       return sendJson(res, 200, { success: true, licensed: false });
     }
 
@@ -775,7 +939,7 @@ async function handler(req, res) {
         }
       }
       const safeMeta = buildSafeAuthMeta(cfg.auth);
-      return sendJson(res, 200, {
+      const statusOut = {
         success: true,
         enforced: true,
         bootId: SERVER_BOOT_ID,
@@ -786,6 +950,9 @@ async function handler(req, res) {
         activeSerialId: licState.activeSerialId,
         activeSerialHint: licState.activeSerialHint,
         requireEveryLaunch: licState.requireEveryLaunch,
+        placeBound: !!licState.placeBound,
+        placeLabel: licState.placeLabel || '',
+        licenseSource: licState.source || '',
         serialLockoutSeconds: rlSerial.lockRem,
         authenticated: !!sess,
         locked: !sess,
@@ -797,7 +964,9 @@ async function handler(req, res) {
         lockoutSeconds: rlLogin.lockRem,
         profile: safeMeta.profile,
         staffProfile: safeMeta.staffProfile
-      });
+      };
+      if (licState.freshDeviceLicToken) statusOut.deviceLicToken = licState.freshDeviceLicToken;
+      return sendJson(res, 200, statusOut);
     }
 
     if (reqPath === '/api/auth/login' && method === 'POST') {
@@ -898,11 +1067,13 @@ async function handler(req, res) {
     if (reqPath === '/api/license/list' && method === 'GET') {
       if (session.role !== 'admin') return sendJson(res, 403, { success: false, error: 'إدارة السيريالات متاحة للأدمن فقط' });
       const freshCfg = await loadConfig(true);
+      const validDevices = pruneInvalidTrustedDevices(freshCfg.license);
       return sendJson(res, 200, {
         success: true,
         activeSerialId: licState.activeSerialId,
         activeSerialHint: licState.activeSerialHint,
         requireEveryLaunch: !!freshCfg.license.requireEveryLaunch,
+        trustedDevicesCount: validDevices.length,
         serials: buildSafeLicenseSlots(freshCfg.license)
       });
     }
@@ -921,6 +1092,7 @@ async function handler(req, res) {
       const slots = freshCfg.license.serials || [];
       let generatedSerial = '';
       let generatedSerials = null;
+      let generatedDeviceLicToken = '';
 
       if (action === 'add') {
         const plainSer = String(body.serial || '').trim() ? String(body.serial).trim().toUpperCase() : generateCryptoSerial();
@@ -979,33 +1151,61 @@ async function handler(req, res) {
           slots.push({ id, hint, label: 'ترخيص #' + i, salt: h.salt, hash: h.hash, iter: h.iter, enabled: true, createdAt: today });
           generatedSerials.push({ id, serial: plainSer, hint });
         }
-        // Re-bind current Admin's browser cookie to new slot #1 so admin isn't locked out
+        // Re-bind current Admin's browser cookie + device/place fingerprint to new slot #1 so admin isn't locked out
         const fSlot = slots[0];
         const fFp = computeSerialEntryFingerprint(fSlot);
         const reqEv = !!freshCfg.license.requireEveryLaunch;
-        setCookie(req, res, 'ssp_lic', encryptJsonToken({ sid: fSlot.id, fp: fFp, hint: fSlot.hint, persistent: !reqEv, iat: Date.now() }), reqEv ? {} : { maxAge: 31536000 });
+        freshCfg.license.trustedEpoch = (Number(freshCfg.license.trustedEpoch) || 1) + 1;
+        freshCfg.license.trustedDevices = [];
+        const newLicTok = buildDeviceLicToken(fSlot, reqInfo.hwHash, freshCfg.license.trustedEpoch, !reqEv);
+        setCookie(req, res, 'ssp_lic', newLicTok, reqEv ? {} : { maxAge: 34560000 });
+        if (!reqEv && (reqInfo.hwHash || reqInfo.placeHash)) upsertTrustedDevice(freshCfg.license, fSlot, reqInfo);
         const nextAuthTok = encryptJsonToken({ role: session.role, username: session.username, authTag: computeAuthStateTag(freshCfg.auth), licFp: fFp, iat: Date.now(), exp: Date.now() + 12 * 3600 * 1000 });
         setCookie(req, res, 'ssp_auth', nextAuthTok, {});
+        generatedDeviceLicToken = reqEv ? '' : newLicTok;
       } else if (action === 'set_policy') {
         const reqEv = !!body.requireEveryLaunch;
         freshCfg.license.requireEveryLaunch = reqEv;
-        setCookie(req, res, 'ssp_lic', encryptJsonToken({
-          sid: licState.activeSerialId, fp: licState.activeSerialFp, hint: licState.activeSerialHint, persistent: !reqEv, iat: Date.now()
-        }), reqEv ? {} : { maxAge: 31536000 });
+        const curEpoch = Number(freshCfg.license.trustedEpoch) || 1;
+        const activeSlot = findActiveEnabledSlot(freshCfg.license, licState.activeSerialId, licState.activeSerialFp);
+        if (reqEv) {
+          freshCfg.license.trustedDevices = [];
+        } else if (activeSlot && (reqInfo.hwHash || reqInfo.placeHash)) {
+          upsertTrustedDevice(freshCfg.license, activeSlot, reqInfo);
+        }
+        const updatedLicTok = activeSlot
+          ? buildDeviceLicToken(activeSlot, reqInfo.hwHash, curEpoch, !reqEv)
+          : encryptJsonToken({ sid: licState.activeSerialId, fp: licState.activeSerialFp, hint: licState.activeSerialHint, hwHash: reqInfo.hwHash, epoch: curEpoch, persistent: !reqEv, iat: Date.now() });
+        setCookie(req, res, 'ssp_lic', updatedLicTok, reqEv ? {} : { maxAge: 34560000 });
+        generatedDeviceLicToken = reqEv ? '' : updatedLicTok;
+      } else if (action === 'clear_devices') {
+        freshCfg.license.trustedEpoch = (Number(freshCfg.license.trustedEpoch) || 1) + 1;
+        freshCfg.license.trustedDevices = [];
+        const reqEv = !!freshCfg.license.requireEveryLaunch;
+        const activeSlot = findActiveEnabledSlot(freshCfg.license, licState.activeSerialId, licState.activeSerialFp);
+        if (activeSlot) {
+          const freshAdmTok = buildDeviceLicToken(activeSlot, reqInfo.hwHash, freshCfg.license.trustedEpoch, !reqEv);
+          setCookie(req, res, 'ssp_lic', freshAdmTok, reqEv ? {} : { maxAge: 34560000 });
+          if (!reqEv && (reqInfo.hwHash || reqInfo.placeHash)) upsertTrustedDevice(freshCfg.license, activeSlot, reqInfo);
+          generatedDeviceLicToken = reqEv ? '' : freshAdmTok;
+        }
       } else {
         return sendJson(res, 400, { success: false, error: 'إجراء غير مدعوم' });
       }
 
       freshCfg.license.serials = slots;
+      pruneInvalidTrustedDevices(freshCfg.license);
       await saveConfig(freshCfg);
       const out = {
         success: true,
         action,
         requireEveryLaunch: !!freshCfg.license.requireEveryLaunch,
+        trustedDevicesCount: (freshCfg.license.trustedDevices || []).length,
         serials: buildSafeLicenseSlots(freshCfg.license)
       };
       if (generatedSerial) out.generatedSerial = generatedSerial;
       if (generatedSerials) out.generatedSerials = generatedSerials;
+      if (typeof generatedDeviceLicToken === 'string' && generatedDeviceLicToken) out.deviceLicToken = generatedDeviceLicToken;
       return sendJson(res, 200, out);
     }
 
